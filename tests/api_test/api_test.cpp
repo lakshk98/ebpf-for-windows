@@ -3,7 +3,9 @@
 
 #define CATCH_CONFIG_RUNNER
 
+// clang-format off
 #include <winsock2.h>
+// clang-format on
 
 #include "../sample/ext/common/sample_ext_helper.h"
 #include "api_internal.h"
@@ -12,8 +14,10 @@
 #include "bpf/libbpf.h"
 #include "catch_wrapper.hpp"
 #include "common_tests.h"
+#include "device_helper.hpp"
 #include "ebpf_core_structs.h"
 #include "ebpf_ring_buffer_record.h"
+#include "ebpf_shared_framework.h"
 #include "ebpf_store_helper.h"
 #include "ebpf_structs.h"
 #include "misc_helper.h"
@@ -28,6 +32,7 @@
 #include <ws2tcpip.h>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <io.h>
 #include <lsalookup.h>
@@ -39,6 +44,7 @@
 #include <processthreadsapi.h>
 #include <thread>
 #include <vector>
+#include <winioctl.h>
 using namespace std::chrono_literals;
 
 static int _stress_test_duration = 60; // Default to 60 seconds.
@@ -321,31 +327,36 @@ void
 ring_buffer_api_test(ebpf_execution_type_t execution_type)
 {
     struct bpf_object* object = nullptr;
-    hook_helper_t hook(EBPF_ATTACH_TYPE_BIND);
+    hook_helper_t hook(EBPF_ATTACH_TYPE_SAMPLE);
     native_module_helper_t module_helper;
-    module_helper.initialize("bindmonitor_ringbuf", execution_type);
+    module_helper.initialize("test_sample_ringbuf", execution_type);
     program_load_attach_helper_t _helper;
     _helper.initialize(
-        module_helper.get_file_name().c_str(), BPF_PROG_TYPE_BIND, "bind_monitor", execution_type, nullptr, 0, hook);
+        module_helper.get_file_name().c_str(),
+        BPF_PROG_TYPE_SAMPLE,
+        "test_program_entry",
+        execution_type,
+        nullptr,
+        0,
+        hook);
     object = _helper.get_object();
 
-    fd_t process_map_fd = bpf_object__find_map_fd_by_name(object, "process_map");
-    REQUIRE(process_map_fd > 0);
+    fd_t test_map_fd = bpf_object__find_map_fd_by_name(object, "test_map");
+    REQUIRE(test_map_fd > 0);
 
-    // Create a list of fake app IDs and set it to event context.
-    std::wstring app_id = L"api_test.exe";
-    std::vector<std::vector<char>> app_ids;
-    char* p = reinterpret_cast<char*>(&app_id[0]);
-    std::vector<char> temp(p, p + (app_id.size() + 1) * sizeof(wchar_t));
+    _sample_extension_helper extension;
+    REQUIRE(extension.initialize());
 
-    // ring_buffer_api_test_helper expects a list of app IDs of size RING_BUFFER_TEST_EVENT_COUNT.
+    std::vector<std::vector<char>> expected_records;
     for (auto i = 0; i < RING_BUFFER_TEST_EVENT_COUNT; i++) {
-        app_ids.push_back(temp);
+        std::string record = "ring_buffer_event_" + std::to_string(i);
+        expected_records.emplace_back(record.begin(), record.end());
     }
 
-    ring_buffer_api_test_helper(process_map_fd, app_ids, [](int i) {
-        const uint16_t _test_port = 12345 + static_cast<uint16_t>(i);
-        perform_socket_bind(_test_port, true);
+    ring_buffer_api_test_helper(test_map_fd, expected_records, [&extension, &expected_records](int i) {
+        std::vector<char> input_buffer = expected_records[i];
+        std::vector<char> output_buffer(input_buffer.size());
+        REQUIRE(extension.invoke(input_buffer, output_buffer));
     });
 }
 
@@ -381,16 +392,18 @@ TEST_CASE("divide_by_zero_native", "[divide_by_zero]") { divide_by_zero_test_km(
 TEMPLATE_TEST_CASE("ring_buffer_sync_api", "[ring_buffer]", ENABLED_EXECUTION_TYPES)
 {
     ebpf_execution_type_t execution_type = TestType::value;
-    std::string file_name = _get_program_file_name("bindmonitor_ringbuf", execution_type);
-    const uint16_t base_test_port = 12300;
+    std::string file_name = _get_program_file_name("test_sample_ringbuf", execution_type);
     struct bpf_object* object = nullptr;
-    hook_helper_t hook(EBPF_ATTACH_TYPE_BIND);
+    hook_helper_t hook(EBPF_ATTACH_TYPE_SAMPLE);
     program_load_attach_helper_t _helper;
-    _helper.initialize(file_name.c_str(), BPF_PROG_TYPE_BIND, "bind_monitor", execution_type, nullptr, 0, hook);
+    _helper.initialize(file_name.c_str(), BPF_PROG_TYPE_SAMPLE, "test_program_entry", execution_type, nullptr, 0, hook);
     object = _helper.get_object();
 
-    fd_t process_map_fd = bpf_object__find_map_fd_by_name(object, "process_map");
-    REQUIRE(process_map_fd > 0);
+    fd_t test_map_fd = bpf_object__find_map_fd_by_name(object, "test_map");
+    REQUIRE(test_map_fd > 0);
+
+    _sample_extension_helper extension;
+    REQUIRE(extension.initialize());
 
     // Create a synchronous ring buffer (default mode without auto-callback flag).
     ebpf_ring_buffer_opts ring_opts{.sz = sizeof(ring_opts), .flags = 0};
@@ -400,34 +413,44 @@ TEMPLATE_TEST_CASE("ring_buffer_sync_api", "[ring_buffer]", ENABLED_EXECUTION_TY
 
 #pragma warning(suppress : 4996) // deprecated
     auto ring = ebpf_ring_buffer__new(
-        process_map_fd,
-        [](void* ctx, void* /*data*/, size_t /*size */) {
-            uint32_t* count = reinterpret_cast<uint32_t*>(ctx);
+        test_map_fd,
+        [](void* ctx, void* data, size_t size) {
+            auto* count = static_cast<uint32_t*>(ctx);
+            uint32_t sequence = 0;
+            REQUIRE(size == sizeof(sequence));
+            std::memcpy(&sequence, data, sizeof(sequence));
+            REQUIRE(sequence == *count);
             (*count)++;
             return 0;
         },
         &event_count,
         &ring_opts);
     REQUIRE(ring != nullptr);
+    auto ring_cleanup = std::unique_ptr<ring_buffer, decltype(&ring_buffer__free)>(ring, ring_buffer__free);
 
     // Test ebpf_ring_buffer_get_wait_handle.
     ebpf_handle_t wait_handle = ebpf_ring_buffer_get_wait_handle(ring);
     REQUIRE(wait_handle != ebpf_handle_invalid);
 
-    // Generate event to consume by triggering socket bind.
-    perform_socket_bind(base_test_port, true);
+    auto generate_event = [&extension](uint32_t sequence) {
+        std::vector<char> input_buffer(sizeof(sequence));
+        std::vector<char> output_buffer(input_buffer.size());
+        std::memcpy(input_buffer.data(), &sequence, sizeof(sequence));
+        REQUIRE(extension.invoke(input_buffer, output_buffer));
+    };
+    generate_event(0);
 
     // Test 1: Use WaitForSingleObject and consume to verify we can consume after notify.
     DWORD wait_result = WaitForSingleObject(reinterpret_cast<HANDLE>(wait_handle), 5000); // 5 second timeout.
     REQUIRE(wait_result == WAIT_OBJECT_0);
 
     int consume_result = ring_buffer__consume(ring);
-    REQUIRE(consume_result > 0);
-    REQUIRE(event_count > 0);
+    REQUIRE(consume_result == 1);
+    REQUIRE(event_count == 1);
 
     // Generate some additional events.
-    for (uint16_t i = 1; i < expected_events; i++) {
-        perform_socket_bind(base_test_port + i, true);
+    for (uint32_t i = 1; i < expected_events; i++) {
+        generate_event(i);
     }
 
     // Test 2: Use poll API in a loop until we get all expected events.
@@ -449,11 +472,9 @@ TEMPLATE_TEST_CASE("ring_buffer_sync_api", "[ring_buffer]", ENABLED_EXECUTION_TY
         iteration++;
     }
 
-    REQUIRE(total_events_polled > 0);
-    REQUIRE(event_count >= expected_events);
-
-    // Clean up.
-    ring_buffer__free(ring);
+    CAPTURE(iteration, total_events_polled, event_count);
+    REQUIRE(total_events_polled == expected_events - 1);
+    REQUIRE(event_count == expected_events);
 }
 
 // Test synchronous ring buffer consume API.
@@ -1013,6 +1034,100 @@ TEST_CASE("duplicate_fd", "")
     REQUIRE(bpf_map_lookup_elem(map_fd1, &key, &value) == 0);
 
     REQUIRE(ebpf_close_fd(map_fd1) == EBPF_SUCCESS);
+}
+
+static void
+_require_control_ioctl_access_denied(HANDLE handle)
+{
+    ebpf_operation_get_next_id_request_t request{};
+    request.header.id = EBPF_OPERATION_GET_NEXT_MAP_ID;
+    request.header.length = sizeof(request);
+    ebpf_operation_get_next_id_reply_t reply{};
+    DWORD bytes_returned = 0;
+    BOOL result = DeviceIoControl(
+        handle,
+        IOCTL_EBPF_CTL_METHOD_BUFFERED,
+        &request,
+        sizeof(request),
+        &reply,
+        sizeof(reply),
+        &bytes_returned,
+        nullptr);
+    DWORD error = GetLastError();
+    REQUIRE_FALSE(result);
+    REQUIRE(error == ERROR_ACCESS_DENIED);
+}
+
+TEST_CASE("control_ioctl_handle_access", "[ioctl]")
+{
+    unique_fd map_fd(
+        bpf_map_create(BPF_MAP_TYPE_ARRAY, "ioctl_access", sizeof(uint32_t), sizeof(uint32_t), 1, nullptr));
+    REQUIRE(map_fd);
+
+    for (DWORD access : {DWORD{0}, DWORD{GENERIC_READ}, DWORD{GENERIC_WRITE}, DWORD{GENERIC_READ | GENERIC_WRITE}}) {
+        CAPTURE(access);
+        unique_handle handle(CreateFileW(EBPF_DEVICE_WIN32_NAME, access, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
+        REQUIRE(handle);
+        if (access != (GENERIC_READ | GENERIC_WRITE)) {
+            _require_control_ioctl_access_denied(handle.get());
+        }
+
+        // The old FILE_ANY_ACCESS code must not provide a way around the access check.
+        DWORD bytes_returned = 0;
+        BOOL result = DeviceIoControl(
+            handle.get(),
+            CTL_CODE(EBPF_IOCTL_TYPE, 0x900, METHOD_BUFFERED, FILE_ANY_ACCESS),
+            nullptr,
+            0,
+            nullptr,
+            0,
+            &bytes_returned,
+            nullptr);
+        DWORD error = GetLastError();
+        REQUIRE_FALSE(result);
+        REQUIRE(error == ERROR_INVALID_FUNCTION);
+    }
+}
+
+TEST_CASE("object_handle_ioctl_access", "[ioctl]")
+{
+    native_module_helper_t native_helper;
+    native_helper.initialize("test_sample_ebpf", EBPF_EXECUTION_NATIVE);
+    bpf_object* object = nullptr;
+    fd_t program_fd = ebpf_fd_invalid;
+    REQUIRE(
+        program_load_helper(
+            native_helper.get_file_name().c_str(), BPF_PROG_TYPE_SAMPLE, EBPF_EXECUTION_NATIVE, &object, &program_fd) ==
+        0);
+    bpf_object_ptr object_ptr(object);
+    hook_helper_t hook(EBPF_ATTACH_TYPE_SAMPLE);
+    bpf_link* link = hook.attach(program_fd, nullptr, 0);
+    REQUIRE(link != nullptr);
+    unique_fd map_fd(
+        bpf_map_create(BPF_MAP_TYPE_ARRAY, "ioctl_access", sizeof(uint32_t), sizeof(uint32_t), 1, nullptr));
+    REQUIRE(map_fd);
+
+    const char* pin_path = "BPF:\\ioctl_access_map";
+    REQUIRE(bpf_obj_pin(map_fd.get(), pin_path) == 0);
+    unique_fd reopened_map(bpf_obj_get(pin_path));
+    REQUIRE(ebpf_object_unpin(pin_path) == EBPF_SUCCESS);
+    REQUIRE(reopened_map);
+
+    for (fd_t fd : {map_fd.get(), reopened_map.get(), program_fd, bpf_link__fd(link), object->native_module_fd}) {
+        CAPTURE(fd);
+        HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        REQUIRE(handle != INVALID_HANDLE_VALUE);
+        REQUIRE(GetFileType(handle) == FILE_TYPE_CHAR);
+        _require_control_ioctl_access_denied(handle);
+
+        fd_t duplicate_fd = ebpf_fd_invalid;
+        REQUIRE(ebpf_duplicate_fd(fd, &duplicate_fd) == EBPF_SUCCESS);
+        unique_fd duplicate(duplicate_fd);
+        HANDLE duplicate_handle = reinterpret_cast<HANDLE>(_get_osfhandle(duplicate.get()));
+        REQUIRE(GetFileType(duplicate_handle) == FILE_TYPE_CHAR);
+        _require_control_ioctl_access_denied(duplicate_handle);
+        REQUIRE(_close(duplicate.release()) == 0);
+    }
 }
 
 TEST_CASE("tailcall_load_test_native", "[tailcall_load_test]") { tailcall_load_test("tail_call_multiple.sys"); }
